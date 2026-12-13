@@ -1,11 +1,14 @@
 [package]
 name = "quinn-congestions"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+license = "Apache-2.0"
+description = "BBR, Brutal and PCC Vivace congestion controllers for wind-quinn"
+repository = "https://github.com/rust-proxy/quinn-congestions"
 
 [dependencies]
-quinn = { git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", default-features = false }
-quinn-proto = { git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", default-features = false }
+quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", default-features = false }
+quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.2", default-features = false }
 rand = "0.10"
 rand_pcg = "0.10"
 
@@ -13,4 +16,4 @@ rand_pcg = "0.10"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 rcgen = "0.14"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { package = "wind-rustls", version = "=0.23.48-1", default-features = false, features = ["ring"] }
