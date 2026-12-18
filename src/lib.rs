@@ -1,4 +1,5 @@
 pub mod bbr;
+pub mod bbr3;
 pub mod brutal;
 pub mod vivace;
 

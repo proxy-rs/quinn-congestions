@@ -1,0 +1,626 @@
+diff --git a/src/bbr3/mod.rs b/src/bbr3/mod.rs
+index 7a48e86..09d242f 100644
+--- a/src/bbr3/mod.rs
++++ b/src/bbr3/mod.rs
+@@ -1,14 +1,32 @@
++//! Local port of Quinn BBRv3.
++//!
++//! ```
++//! use std::sync::Arc;
++//!
++//! use quinn_congestions::bbr3::Bbr3Config;
++//!
++//! let mut transport = quinn::TransportConfig::default();
++//! transport.congestion_controller_factory(Arc::new(Bbr3Config::default()));
++//! ```
++
+ mod max_filter;
+ 
+-use std::{any::Any, collections::VecDeque, sync::Arc};
++use std::{
++	any::Any,
++	collections::VecDeque,
++	sync::Arc,
++	time::{Duration, Instant},
++};
+ 
++use quinn_proto::{
++	RttEstimator,
++	congestion::{Controller, ControllerFactory, ControllerMetrics, SpaceId},
++};
+ use rand::{RngExt, SeedableRng};
+ use rand_pcg::Pcg32;
+ 
+-use crate::{
+-	Duration, Instant, RttEstimator,
+-	congestion::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory, ControllerMetrics, SpaceId, bbr3::max_filter::MaxFilter},
+-};
++use self::max_filter::MaxFilter;
++use crate::BASE_DATAGRAM_SIZE;
+ 
+ /// Substates when probing bandwidth
+ /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3>
+@@ -533,6 +551,43 @@ pub struct Bbr3 {
+ }
+ 
+ impl Bbr3 {
++	// Quinn keeps RttEstimator's constructor private. Share the ACK logic with
++	// the simulator, which only needs the packet's send and delivery times.
++	fn ack_packet(&mut self, now: Instant, sent: Instant, bytes: u64, packet_number: u64, space: SpaceId) {
++		self.check_recovery_done(sent);
++		self.delivered += bytes;
++		self.delivered_time = Some(now);
++		self.newly_acked += bytes;
++		let packets = &mut self.packets[space as usize];
++		let Ok(index) = packets.binary_search_by_key(&packet_number, |p| p.packet_number) else {
++			return;
++		};
++		packets[index].acknowledged = true;
++		let p = packets[index];
++		// The first packet of each ACK starts its sample even if older than the
++		// last ACK's newest, so a reordered ACK never inherits the previous
++		// ACK's labels.
++		if self.rs_has_data && !self.is_newest_packet(sent, space, packet_number) {
++			return;
++		}
++		self.rs_has_data = true;
++		self.first_send_time = Some(p.send_time);
++		self.rs = Some(BbrRateSample {
++			delivery_rate:   0.0,
++			is_app_limited:  p.is_app_limited,
++			interval:        Duration::ZERO,
++			delivered:       0,
++			prior_delivered: p.delivered,
++			send_elapsed:    p.send_time - p.first_send_time,
++			ack_elapsed:     now - p.delivered_time,
++			rtt:             now - p.send_time,
++			tx_in_flight:    p.tx_in_flight,
++			lost:            self.lost.saturating_sub(p.lost),
++			last_end_seq:    packet_number,
++			last_packet:     p,
++		});
++	}
++
+ 	/// equivalent to OnInit <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.2.1>
+ 	fn new(config: Arc<Bbr3Config>, current_mtu: u16) -> Self {
+ 		let probe_rng: Pcg32;
+@@ -1715,38 +1770,7 @@ impl Controller for Bbr3 {
+ 		_app_limited: bool,
+ 		_rtt: &RttEstimator,
+ 	) {
+-		self.check_recovery_done(sent);
+-		self.delivered += bytes;
+-		self.delivered_time = Some(now);
+-		self.newly_acked += bytes;
+-		let packets = &mut self.packets[space as usize];
+-		let Ok(index) = packets.binary_search_by_key(&packet_number, |p| p.packet_number) else {
+-			return;
+-		};
+-		packets[index].acknowledged = true;
+-		let p = packets[index];
+-		// The first packet of each ACK starts its sample even if older than the
+-		// last ACK's newest, so a reordered ACK never inherits the previous
+-		// ACK's labels.
+-		if self.rs_has_data && !self.is_newest_packet(sent, space, packet_number) {
+-			return;
+-		}
+-		self.rs_has_data = true;
+-		self.first_send_time = Some(p.send_time);
+-		self.rs = Some(BbrRateSample {
+-			delivery_rate:   0.0,
+-			is_app_limited:  p.is_app_limited,
+-			interval:        Duration::ZERO,
+-			delivered:       0,
+-			prior_delivered: p.delivered,
+-			send_elapsed:    p.send_time - p.first_send_time,
+-			ack_elapsed:     now - p.delivered_time,
+-			rtt:             now - p.send_time,
+-			tx_in_flight:    p.tx_in_flight,
+-			lost:            self.lost.saturating_sub(p.lost),
+-			last_end_seq:    packet_number,
+-			last_packet:     p,
+-		});
++		self.ack_packet(now, sent, bytes, packet_number, space);
+ 	}
+ 
+ 	/// equivalent to GenerateRateSample, UpdateModelAndState, and
+@@ -1918,13 +1942,12 @@ impl Controller for Bbr3 {
+ 	}
+ 
+ 	fn metrics(&self) -> ControllerMetrics {
+-		ControllerMetrics {
+-			congestion_window:  self.window(),
+-			ssthresh:           None,
+-			pacing_rate:        Some(self.pacing_rate.round() as u64),
+-			bandwidth_estimate: (self.max_bw > 0.0).then_some((self.max_bw * 8.0).round() as u64),
+-			send_quantum:       Some(self.send_quantum),
+-		}
++		let mut metrics = ControllerMetrics::default();
++		metrics.congestion_window = self.window();
++		metrics.pacing_rate = Some(self.pacing_rate.round() as u64);
++		metrics.bandwidth_estimate = (self.max_bw > 0.0).then_some((self.max_bw * 8.0).round() as u64);
++		metrics.send_quantum = Some(self.send_quantum);
++		metrics
+ 	}
+ 
+ 	fn clone_box(&self) -> Box<dyn Controller> {
+@@ -2146,7 +2169,7 @@ mod test {
+ 	}
+ 
+ 	/// Single-bottleneck FIFO link simulator driving the real BBR
+-	/// `on_packet_sent`/`on_ack`/`on_end_acks` path against a constant
++	/// `on_packet_sent`/`ack_packet`/`on_end_acks` path against a constant
+ 	/// bandwidth `bw`, constant propagation `rtt_ns`, and an infinite buffer
+ 	/// (no loss). Packets queue at the bottleneck and are served at `bw`. The
+ 	/// sender always has data, paced at BBR's chosen rate, so it is
+@@ -2155,9 +2178,9 @@ mod test {
+ 	/// app-limiting, a mid-flight bandwidth change, idle periods, or ACK
+ 	/// aggregation use their own loops.
+ 	struct Sim {
+-		bbr:            Bbr3,
+-		base:           Instant,
+-		rtt_est:        RttEstimator,
++		bbr:  Bbr3,
++		base: Instant,
++
+ 		flight:         VecDeque<SimPacket>,
+ 		now_ns:         u64,
+ 		next_send_ns:   u64,
+@@ -2178,7 +2201,7 @@ mod test {
+ 			Self {
+ 				bbr: Bbr3::new(Arc::new(config), mss as u16),
+ 				base: Instant::now(),
+-				rtt_est: RttEstimator::new(Duration::from_nanos(rtt_ns)),
++
+ 				flight: VecDeque::new(),
+ 				now_ns: 0,
+ 				next_send_ns: 0,
+@@ -2223,8 +2246,7 @@ mod test {
+ 				let p = self.flight.remove(i).unwrap();
+ 				self.inflight -= self.mss;
+ 				let sent = self.at(p.send_ns);
+-				self.bbr
+-					.on_ack(now, sent, self.mss, pn, SpaceId::Data, app_limited, &self.rtt_est);
++				self.bbr.ack_packet(now, sent, self.mss, pn, SpaceId::Data);
+ 			}
+ 			// The transport reports the largest packet ever acked; only its
+ 			// presence matters.
+@@ -2313,10 +2335,8 @@ mod test {
+ 					self.inflight -= self.mss;
+ 					let now_at = self.base + Duration::from_nanos(self.now_ns);
+ 					let send_at = self.base + Duration::from_nanos(p.send_ns);
+-					self.rtt_est
+-						.update(Duration::ZERO, Duration::from_nanos(self.now_ns - p.send_ns));
+-					self.bbr
+-						.on_ack(now_at, send_at, self.mss, p.pn, SpaceId::Data, false, &self.rtt_est);
++
++					self.bbr.ack_packet(now_at, send_at, self.mss, p.pn, SpaceId::Data);
+ 					self.bbr.on_end_acks(now_at, self.inflight, false, Some(p.pn), SpaceId::Data);
+ 
+ 					if on_ack(&mut self.bbr, self.now_ns, self.inflight, p.pn).is_break() {
+@@ -2330,6 +2350,34 @@ mod test {
+ 		}
+ 	}
+ 
++	#[test]
++	fn default_factory_matches_quinn_at_startup_and_after_persistent_congestion() {
++		use quinn_proto::congestion::Bbr3Config as QuinnBbr3Config;
++
++		let now = Instant::now();
++		let mut local = Arc::new(Bbr3Config::default()).build(now, 1200);
++		let mut upstream = Arc::new(QuinnBbr3Config::default()).build(now, 1200);
++		let compare = |a: &dyn Controller, b: &dyn Controller| {
++			assert_eq!(a.initial_window(), b.initial_window());
++			assert_eq!(a.window(), b.window());
++			let (a, b) = (a.metrics(), b.metrics());
++			assert_eq!(a.congestion_window, b.congestion_window);
++			assert_eq!(a.ssthresh, b.ssthresh);
++			assert_eq!(a.pacing_rate, b.pacing_rate);
++			assert_eq!(a.bandwidth_estimate, b.bandwidth_estimate);
++			assert_eq!(a.send_quantum, b.send_quantum);
++		};
++		compare(&*local, &*upstream);
++		let lost = now + Duration::from_millis(100);
++		for controller in [&mut local, &mut upstream] {
++			controller.on_mtu_update(1400);
++			controller.on_packet_sent(now, 1400, 0, SpaceId::Data);
++			controller.on_packet_lost(1400, 0, SpaceId::Data, lost);
++			controller.on_congestion_event(lost, now, true, false, 1400, 0, SpaceId::Data);
++		}
++		compare(&*local, &*upstream);
++	}
++
+ 	#[test]
+ 	fn test_probe_rng() {
+ 		let seed: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+@@ -2461,7 +2509,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -2530,8 +2578,7 @@ mod test {
+ 				if p.lost {
+ 					bbr.on_packet_lost(MSS as u16, p.pn, SpaceId::Data, at(now_ns));
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, true, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					if bbr.state == BbrState::Startup {
+ 						match bbr.rs.map(|rs| rs.is_app_limited) {
+ 							Some(true) => startup_app_limited_samples = startup_app_limited_samples.saturating_add(1),
+@@ -2712,7 +2759,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -2768,8 +2815,8 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-				bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 
+ 				// STARTUP -> DRAIN edge: cut the link (over-estimate), record
+@@ -2991,7 +3038,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -3078,16 +3125,7 @@ mod test {
+ 						break;
+ 					}
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(
+-						at(now_ns),
+-						at(p.send_ns),
+-						MSS,
+-						p.pn,
+-						SpaceId::Data,
+-						app_limited_phase,
+-						&rtt_est,
+-					);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, app_limited_phase, Some(p.pn), SpaceId::Data);
+ 
+ 					// Flip to the application-limited, lossy phase the moment
+@@ -3193,7 +3231,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -3270,8 +3308,8 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-				bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, true, &rtt_est);
++
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, true, Some(p.pn), SpaceId::Data);
+ 
+ 				// Record the sample's app-limited flag, but only for STARTUP
+@@ -3892,7 +3930,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -3936,8 +3974,8 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-				bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 
+ 				if bbr.full_bw_reached && matches!(bbr.state, BbrState::ProbeBw(_)) {
+@@ -3956,8 +3994,8 @@ mod test {
+ 		while let Some(p) = flight.pop_front() {
+ 			now_ns = now_ns.max(p.ack_ns);
+ 			inflight -= MSS;
+-			rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-			bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++			bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 			bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 		}
+ 		assert_eq!(inflight, 0, "harness should have drained all in-flight data");
+@@ -4036,8 +4074,8 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-				bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 
+ 				if p.pn == resume_pn {
+@@ -4223,7 +4261,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -4307,8 +4345,8 @@ mod test {
+ 				let largest_pn = burst.last().map(|p| p.pn).unwrap();
+ 				for p in &burst {
+ 					inflight -= MSS;
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				}
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(largest_pn), SpaceId::Data);
+ 
+@@ -4454,7 +4492,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -4558,8 +4596,8 @@ mod test {
+ 				let largest_pn = burst.last().map(|p| p.pn).unwrap();
+ 				for p in &burst {
+ 					inflight -= MSS;
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				}
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(largest_pn), SpaceId::Data);
+ 
+@@ -4794,7 +4832,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(PROP_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -4903,8 +4941,8 @@ mod test {
+ 				let largest_pn = burst.iter().map(|p| p.pn).max().unwrap();
+ 				for p in &burst {
+ 					inflight -= MSS;
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				}
+ 				bbr.on_end_acks(at(now_ns), inflight, false, Some(largest_pn), SpaceId::Data);
+ 
+@@ -5093,7 +5131,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:       u64,
+@@ -5187,8 +5225,7 @@ mod test {
+ 				if p.lost {
+ 					bbr.on_packet_lost(MSS as u16, p.pn, SpaceId::Data, at(now_ns));
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 
+@@ -5367,7 +5404,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:       u64,
+@@ -5456,8 +5493,7 @@ mod test {
+ 				if p.lost {
+ 					bbr.on_packet_lost(MSS as u16, p.pn, SpaceId::Data, at(now_ns));
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 
+@@ -5608,7 +5644,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:       u64,
+@@ -5697,8 +5733,7 @@ mod test {
+ 				if p.lost {
+ 					bbr.on_packet_lost(MSS as u16, p.pn, SpaceId::Data, at(now_ns));
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 
+@@ -5844,7 +5879,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -5943,8 +5978,7 @@ mod test {
+ 						));
+ 					}
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 			} else {
+@@ -6118,7 +6152,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -6219,8 +6253,7 @@ mod test {
+ 						));
+ 					}
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 			} else {
+@@ -6393,7 +6426,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -6462,8 +6495,8 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-				bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, true, &rtt_est);
++
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, true, Some(p.pn), SpaceId::Data);
+ 
+ 				full_bw_reached_ever |= bbr.full_bw_reached;
+@@ -6628,8 +6661,8 @@ mod test {
+ 	/// Asserts on the deciding loss that: `inflight_longterm` was established
+ 	/// finite (and, only ever growing, was still >= that value entering the
+ 	/// loss); the deciding sample was non-app-limited; `inflight_longterm` was
+-	/// reset exactly to the beta-scaled rule `max(tx_in_flight, target_inflight
+-	/// * BETA)` and strictly lower than before the loss (scaled down); the exit
++	/// reset to `max(tx_in_flight, target_inflight * BETA)`,
++	/// strictly lower than before the loss (scaled down); the exit
+ 	/// was loss-driven, not the plateau path (`full_bw_now` false); and
+ 	/// PROBE_UP aborted immediately to PROBE_DOWN.
+ 	#[test]
+@@ -6657,7 +6690,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -6759,8 +6792,7 @@ mod test {
+ 						}
+ 					}
+ 				} else {
+-					rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+-					bbr.on_ack(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data, false, &rtt_est);
++					bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 					bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+ 				}
+ 			} else {
+@@ -6898,7 +6930,7 @@ mod test {
+ 
+ 		let base = Instant::now();
+ 		let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+-		let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
++
+ 
+ 		struct InFlight {
+ 			pn:      u64,
+@@ -6992,7 +7024,7 @@ mod test {
+ 			} else if let Some(p) = flight.pop_front() {
+ 				now_ns = now_ns.max(p.ack_ns);
+ 				inflight -= MSS;
+-				rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
++
+ 
+ 				// update_max_bw runs inside on_end_acks, on the sample this ACK
+ 				// completed. Snapshot max_bw and state around the ACK and read
+@@ -7000,15 +7032,7 @@ mod test {
+ 				// update_max_bw's guard consumed.
+ 				let state_before = bbr.state;
+ 				let max_bw_before = bbr.max_bw;
+-				bbr.on_ack(
+-					at(now_ns),
+-					at(p.send_ns),
+-					MSS,
+-					p.pn,
+-					SpaceId::Data,
+-					app_limited_phase,
+-					&rtt_est,
+-				);
++				bbr.ack_packet(at(now_ns), at(p.send_ns), MSS, p.pn, SpaceId::Data);
+ 				bbr.on_end_acks(at(now_ns), inflight, app_limited_phase, Some(p.pn), SpaceId::Data);
+ 				let max_bw_after = bbr.max_bw;
+ 				let state_after = bbr.state;
+@@ -7906,19 +7930,18 @@ mod test {
+ 	#[test]
+ 	fn ack_samples_the_packet_from_its_own_space() {
+ 		let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), PACKET);
+-		let rtt = RttEstimator::new(Duration::from_millis(100));
+ 		let t0 = Instant::now();
+ 		let at = |ms| t0 + Duration::from_millis(ms);
+-		let c: &mut dyn Controller = &mut bbr;
++		let c = &mut bbr;
+ 
+ 		c.on_packet_sent(at(0), PACKET, 0, SpaceId::Initial);
+ 		c.on_packet_sent(at(1), PACKET, 1, SpaceId::Initial);
+-		c.on_ack(at(10), at(0), PACKET as u64, 0, SpaceId::Initial, false, &rtt);
++		c.ack_packet(at(10), at(0), PACKET as u64, 0, SpaceId::Initial);
+ 		c.on_end_acks(at(10), PACKET as u64, false, Some(0), SpaceId::Initial);
+ 		// Sent after Initial 0 was delivered, so its snapshot counts that
+ 		// delivery.
+ 		c.on_packet_sent(at(11), PACKET, 0, SpaceId::Handshake);
+-		c.on_ack(at(20), at(11), PACKET as u64, 0, SpaceId::Handshake, false, &rtt);
++		c.ack_packet(at(20), at(11), PACKET as u64, 0, SpaceId::Handshake);
+ 
+ 		let rs = bbr.rs.expect("rate sample");
+ 		assert_eq!(rs.last_packet.send_time, at(11));

@@ -405,66 +405,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "quinn"
-version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
- "rustc-hash",
- "socket2",
- "thiserror",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
 name = "quinn-congestions"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
- "quinn",
- "quinn-proto",
  "rand",
  "rand_pcg",
  "rcgen",
- "rustls",
  "tokio",
-]
-
-[[package]]
-name = "quinn-proto"
-version = "0.12.0"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "bytes",
- "getrandom 0.4.3",
- "lru-slab",
- "rand",
- "rand_pcg",
- "rustc-hash",
- "rustls-pki-types",
- "slab",
- "thiserror",
- "tinyvec",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.6.3"
-source = "git+https://github.com/Tipuch/quinn.git?rev=0ebaf7e2c9932e432ef5e7caf916291b02d8277e#0ebaf7e2c9932e432ef5e7caf916291b02d8277e"
-dependencies = [
- "cfg_aliases",
- "libc",
- "socket2",
- "tracing",
- "windows-sys 0.52.0",
+ "wind-quinn",
+ "wind-quinn-proto",
+ "wind-rustls",
 ]
 
 [[package]]
@@ -561,20 +512,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls"
-version = "0.23.43"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
-dependencies = [
- "once_cell",
- "ring",
- "rustls-pki-types",
- "rustls-webpki",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "rustls-pki-types"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -586,9 +523,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -897,6 +834,72 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "wind-quinn"
+version = "0.1.0-0ebaf7e.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49af983ce78ba588be065bb411b7759586df15f1fb420795d49298b877c20d13"
+dependencies = [
+ "bytes",
+ "cfg_aliases",
+ "pin-project-lite",
+ "rustc-hash",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "web-time",
+ "wind-quinn-proto",
+ "wind-quinn-udp",
+]
+
+[[package]]
+name = "wind-quinn-proto"
+version = "0.1.0-0ebaf7e.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a71aaa3e47e3dc206889188a1e4f9f62f360ff364af4f5e3a5a8032a3b342f4"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "lru-slab",
+ "rand",
+ "rand_pcg",
+ "rustc-hash",
+ "rustls-pki-types",
+ "slab",
+ "thiserror",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "wind-quinn-udp"
+version = "0.1.0-0ebaf7e.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0006af2391f99a4620c15cc475aad29d95d1c23b745a36abf07a669f3bbaae54"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wind-rustls"
+version = "0.23.48-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "688d1f4dbfa30ac66a265bc6295410cd89e6c013aa747207c342561aa9bf38d1"
+dependencies = [
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

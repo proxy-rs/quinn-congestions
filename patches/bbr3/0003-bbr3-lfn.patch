@@ -1,0 +1,522 @@
+diff --git b/src/bbr3/lfn.rs b/src/bbr3/lfn.rs
+new file mode 100644
+index 0000000..dbe1433
+--- /dev/null
++++ b/src/bbr3/lfn.rs
+@@ -0,0 +1,84 @@
++use std::sync::Arc;
++
++use super::{
++	Bbr3, Bbr3Config, BbrRateSample, BbrState, Controller, ControllerFactory, Duration, Instant, LOSS_THRESH, ProbeBwSubstate,
++};
++
++/// BBRv3 for long fat networks with background packet loss.
++///
++/// Preserves existing bounds under low queueing. Can delay the response to
++/// real congestion. Select this controller with [Bbr3LfnConfig].
++pub type Bbr3Lfn = Bbr3<true>;
++
++/// Factory for [Bbr3Lfn]. Uses the same initial window as [Bbr3Config].
++///
++/// ```
++/// use std::sync::Arc;
++///
++/// use quinn_congestions::bbr3::Bbr3LfnConfig;
++///
++/// let mut transport = quinn::TransportConfig::default();
++/// transport.congestion_controller_factory(Arc::new(Bbr3LfnConfig::default()));
++/// ```
++#[derive(Clone, Debug, Default)]
++pub struct Bbr3LfnConfig(Bbr3Config);
++
++impl Bbr3LfnConfig {
++	/// Set the initial congestion window in bytes.
++	pub fn initial_window(&mut self, bytes: u64) -> &mut Self {
++		self.0.initial_window(bytes);
++		self
++	}
++}
++
++impl ControllerFactory for Bbr3LfnConfig {
++	fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
++		Box::new(Bbr3Lfn::from_config(&self.0, current_mtu))
++	}
++}
++
++/// Loss declared between consecutive Cruise round boundaries. The first
++/// boundary starts sampling, so a partial round on entry cannot qualify.
++#[derive(Debug, Clone, Default)]
++pub(super) struct CruiseLoss {
++	snapshot: Option<(Instant, u64, u64)>,
++	rates:    [f64; 2],
++}
++
++impl CruiseLoss {
++	pub(super) fn observe(&mut self, now: Instant, delivered: u64, lost: u64, smss: u64, low_queue: bool) {
++		let Some((_, prev_delivered, prev_lost)) = self.snapshot.replace((now, delivered, lost)) else {
++			return;
++		};
++		let losses = lost.saturating_sub(prev_lost);
++		let total = delivered.saturating_sub(prev_delivered).saturating_add(losses);
++
++		// One burst, a small sample or a queued round cannot qualify.
++		let rate = if low_queue && total >= 64 * smss {
++			losses as f64 / total as f64
++		} else {
++			0.0
++		};
++		self.rates = [self.rates[1], if rate <= 0.20 { rate } else { 0.0 }];
++	}
++
++	pub(super) fn baseline(&self, now: Instant, min_rtt: Duration) -> f64 {
++		let Some((stamp, ..)) = self.snapshot else { return 0.0 };
++		if now.saturating_duration_since(stamp) > min_rtt.saturating_mul(6) {
++			return 0.0;
++		}
++		self.rates[0].min(self.rates[1])
++	}
++}
++
++impl<const LFN: bool> Bbr3<LFN> {
++	pub(super) fn keep_probe_limit(&self, now: Instant, rs: &BbrRateSample) -> bool {
++		let baseline = self.cruise_loss.baseline(now, self.min_rtt);
++		self.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
++			&& self.inflight_longterm != u64::MAX
++			&& !rs.is_app_limited
++			&& baseline > LOSS_THRESH
++			&& rs.lost as f64 <= rs.tx_in_flight as f64 * baseline
++			&& self.lfn_low_queue(now, self.inflight_latest.max(rs.tx_in_flight))
++	}
++}
+diff --git a/src/bbr3/mod.rs b/src/bbr3/mod.rs
+index 774e650..0d4e74b 100644
+--- a/src/bbr3/mod.rs
++++ b/src/bbr3/mod.rs
+@@ -1,4 +1,5 @@
+-//! Local port of Quinn BBRv3.
++//! Quinn BBRv3 and the opt-in [Bbr3Lfn] variant for long fat networks.
++//! Use [Bbr3Config] for the default algorithm or [Bbr3LfnConfig] for LFN.
+ //!
+ //! ```
+ //! use std::sync::Arc;
+@@ -9,6 +10,7 @@
+ //! transport.congestion_controller_factory(Arc::new(Bbr3Config::default()));
+ //! ```
+ 
++mod lfn;
+ mod max_filter;
+ 
+ use std::{
+@@ -18,6 +20,8 @@ use std::{
+ 	time::{Duration, Instant},
+ };
+ 
++use lfn::CruiseLoss;
++pub use lfn::{Bbr3Lfn, Bbr3LfnConfig};
+ use quinn_proto::{
+ 	RttEstimator,
+ 	congestion::{Controller, ControllerFactory, ControllerMetrics, SpaceId},
+@@ -187,7 +191,8 @@ struct BbrRateSample {
+ /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-2.5>
+ /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-2.2>
+ #[derive(Debug, Clone)]
+-pub struct Bbr3 {
++pub struct Bbr3<const LFN: bool = false> {
++	cruise_loss: CruiseLoss,
+ 	lfn_loss_exemption: bool,
+ 	probe_loss_attribution: bool,
+ 	// ECN and persistent congestion must still trigger the normal loss
+@@ -564,6 +569,12 @@ pub struct Bbr3 {
+ }
+ 
+ impl Bbr3 {
++	fn new(config: Arc<Bbr3Config>, current_mtu: u16) -> Self {
++		Self::from_config(&config, current_mtu)
++	}
++}
++
++impl<const LFN: bool> Bbr3<LFN> {
+ 	// Quinn keeps RttEstimator's constructor private. Share the ACK logic with
+ 	// the simulator, which only needs the packet's send and delivery times.
+ 	fn ack_packet(&mut self, now: Instant, sent: Instant, bytes: u64, packet_number: u64, space: SpaceId) {
+@@ -602,7 +613,7 @@ impl Bbr3 {
+ 	}
+ 
+ 	/// equivalent to OnInit <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.2.1>
+-	fn new(config: Arc<Bbr3Config>, current_mtu: u16) -> Self {
++	fn from_config(config: &Bbr3Config, current_mtu: u16) -> Self {
+ 		let probe_rng: Pcg32;
+ 		if let Some(probe_seed) = config.probe_rng_seed {
+ 			probe_rng = Pcg32::from_seed(probe_seed);
+@@ -624,8 +635,9 @@ impl Bbr3 {
+ 		let nominal_bandwidth = initial_cwnd as f64 / 0.001;
+ 		let pacing_rate = startup_pacing_gain * nominal_bandwidth;
+ 		Self {
+-			lfn_loss_exemption: config.lfn_loss_exemption,
+-			probe_loss_attribution: config.probe_loss_attribution,
++			cruise_loss: CruiseLoss::default(),
++			lfn_loss_exemption: LFN || config.lfn_loss_exemption,
++			probe_loss_attribution: LFN || config.probe_loss_attribution,
+ 			explicit_congestion_in_round: false,
+ 			smss,
+ 			initial_cwnd,
+@@ -769,6 +781,10 @@ impl Bbr3 {
+ 	/// equivalent to UpdateCongestionSignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.10.3-8>
+ 	fn update_congestion_signals(&mut self, p: BbrPacket, now: Instant) {
+ 		self.update_max_bw(p);
++		if LFN && self.round_start && self.state == BbrState::ProbeBw(ProbeBwSubstate::Cruise) {
++			let low_queue = self.lfn_low_queue(now, self.inflight_latest);
++			self.cruise_loss.observe(now, self.delivered, self.lost, self.smss, low_queue);
++		}
+ 		if !self.loss_round_start {
+ 			return;
+ 		}
+@@ -813,8 +829,12 @@ impl Bbr3 {
+ 			BbrState::ProbeBw(ProbeBwSubstate::Refill) | BbrState::ProbeBw(ProbeBwSubstate::Up) | BbrState::Startup => {}
+ 			_ => {
+ 				if self.loss_in_round {
+-					self.init_lower_bounds();
+-					if !self.lfn_loss_exempt(now) {
++					// Even initializing a bound would pin the current window.
++					let exempt = self.lfn_loss_exempt(now);
++					if !LFN || !exempt {
++						self.init_lower_bounds();
++					}
++					if !exempt {
+ 						self.loss_lower_bounds();
+ 					}
+ 				}
+@@ -826,10 +846,13 @@ impl Bbr3 {
+ 	// Use the unbounded max_bw for the BDP check. Calling get_inflight here
+ 	// would overwrite the model's cached BDP and add QUIC offload allowances.
+ 	fn lfn_loss_exempt(&self, now: Instant) -> bool {
+-		if !self.lfn_loss_exemption
+-			|| self.explicit_congestion_in_round
+-			|| !matches!(self.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise | ProbeBwSubstate::Down))
+-		{
++		self.lfn_loss_exemption
++			&& matches!(self.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise | ProbeBwSubstate::Down))
++			&& self.lfn_low_queue(now, self.inflight_latest)
++	}
++
++	fn lfn_low_queue(&self, now: Instant, volume: u64) -> bool {
++		if self.explicit_congestion_in_round {
+ 			return false;
+ 		}
+ 		let (Some(rs), Some(stamp)) = (&self.rs, self.min_rtt_stamp) else {
+@@ -844,7 +867,7 @@ impl Bbr3 {
+ 			&& rs.rtt.as_nanos() * 5 < self.min_rtt.as_nanos() * 6
+ 			&& bdp.is_finite()
+ 			&& bdp > 0.0
+-			&& self.inflight_latest as f64 * 100.0 <= bdp * 115.0
++			&& volume as f64 * 100.0 <= bdp * 115.0
+ 	}
+ 
+ 	/// equivalent to InitLowerBounds <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.10.3-8>
+@@ -1309,6 +1332,7 @@ impl Bbr3 {
+ 
+ 	/// equivalent to EnterProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.4.3-4>
+ 	fn enter_probe_rtt(&mut self) {
++		self.cruise_loss = CruiseLoss::default();
+ 		self.state = BbrState::ProbeRtt;
+ 		self.prev_probe_precautionary = false;
+ 		self.pacing_gain = self.default_pacing_gain;
+@@ -1373,6 +1397,7 @@ impl Bbr3 {
+ 	/// equivalent to BBRHandleRestartFromIdle <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.4.1>
+ 	fn handle_restart_from_idle(&mut self, now: Instant) {
+ 		if self.inflight == 0 && self.app_limited != 0 {
++			self.cruise_loss = CruiseLoss::default();
+ 			self.idle_restart = true;
+ 			self.extra_acked_interval_start = Some(now);
+ 			match self.state {
+@@ -1642,9 +1667,17 @@ impl Bbr3 {
+ 			rate_sample.is_app_limited = p.is_app_limited;
+ 			self.rs = Some(rate_sample);
+ 			if self.is_inflight_too_high() {
++				// Compare the complete flight before truncating it to the loss
++				// prefix.
++				let floor = if LFN && packet_loss.is_some() && self.keep_probe_limit(now, &rate_sample) {
++					self.inflight_longterm
++				} else {
++					self.cruise_loss = CruiseLoss::default();
++					0
++				};
+ 				rate_sample.tx_in_flight = self.inflight_at_loss(p.size as u64);
+ 				self.rs = Some(rate_sample);
+-				self.handle_inflight_too_high(now);
++				self.handle_inflight_too_high(now, floor);
+ 			}
+ 		}
+ 	}
+@@ -1711,14 +1744,15 @@ impl Bbr3 {
+ 	}
+ 
+ 	/// equivalent to BBRHandleInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.10.2-1>
+-	fn handle_inflight_too_high(&mut self, now: Instant) {
++	fn handle_inflight_too_high(&mut self, now: Instant, floor: u64) {
+ 		self.bw_probe_samples = false;
+ 		self.prev_probe_too_high = true;
+ 		self.prev_probe_precautionary = false;
+ 		if let Some(rate_sample) = self.rs
+ 			&& !rate_sample.is_app_limited
+ 		{
+-			self.inflight_longterm = Ord::max(rate_sample.tx_in_flight, (self.target_inflight() as f64 * BETA) as u64);
++			let limit = Ord::max(rate_sample.tx_in_flight, (self.target_inflight() as f64 * BETA) as u64);
++			self.inflight_longterm = limit.max(floor);
+ 		}
+ 
+ 		if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
+@@ -1753,6 +1787,7 @@ impl Bbr3 {
+ 
+ 	/// equivalent to ResetCongestionSignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.10.3-8>
+ 	fn reset_congestion_signals(&mut self) {
++		self.cruise_loss = CruiseLoss::default();
+ 		self.loss_in_round = false;
+ 		self.explicit_congestion_in_round = false;
+ 		self.bw_latest = 0.0;
+@@ -1775,7 +1810,7 @@ impl Bbr3 {
+ 	}
+ }
+ 
+-impl Controller for Bbr3 {
++impl<const LFN: bool> Controller for Bbr3<LFN> {
+ 	/// equivalent to OnTransmit and OnPacketSent: checks for a restart from
+ 	/// idle, then takes the packet's delivery snapshot.
+ 	/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.2.2>
+@@ -1919,6 +1954,9 @@ impl Controller for Bbr3 {
+ 	) {
+ 		// only process ecn here, regular packet loss is detected per packet in
+ 		// on_packet_lost.
++		if is_ecn || is_persistent_congestion {
++			self.cruise_loss = CruiseLoss::default();
++		}
+ 		if is_ecn {
+ 			self.lost += lost_bytes;
+ 			self.process_lost_packet(largest_lost, space, now, None);
+@@ -1945,6 +1983,7 @@ impl Controller for Bbr3 {
+ 
+ 	/// equivalent to BBRHandleSpuriousLossDetection: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.11.2>
+ 	fn on_spurious_congestion_event(&mut self) {
++		self.cruise_loss = CruiseLoss::default();
+ 		self.restore_cwnd();
+ 		// No ACK processing may follow to re-bound the window, as when the ACK
+ 		// covers only packets declared lost. ProbeRTT's exit restores the rest.
+@@ -2248,6 +2287,8 @@ mod test {
+ 
+ 	use super::*;
+ 
++	mod lfn_tests;
++
+ 	/// PROBE_UP model taken before a (possibly spurious) loss:
+ 	/// (state, bw_shortterm, inflight_shortterm, inflight_longterm).
+ 	type UndoSnapshot = (BbrState, f64, u64, u64);
+@@ -2272,8 +2313,8 @@ mod test {
+ 	/// constant-link tests (A.1/A.3/A.5/A.8/A.9/A.10); tests needing loss,
+ 	/// app-limiting, a mid-flight bandwidth change, idle periods, or ACK
+ 	/// aggregation use their own loops.
+-	struct Sim {
+-		bbr:  Bbr3,
++	struct Simulator<const LFN: bool> {
++		bbr:  Bbr3<LFN>,
+ 		base: Instant,
+ 
+ 		flight:         VecDeque<SimPacket>,
+@@ -2291,10 +2332,12 @@ mod test {
+ 		btl_service_ns: u64,
+ 	}
+ 
+-	impl Sim {
++	type Sim = Simulator<false>;
++
++	impl<const LFN: bool> Simulator<LFN> {
+ 		fn new(config: Bbr3Config, mss: u64, bw: f64, rtt_ns: u64) -> Self {
+ 			Self {
+-				bbr: Bbr3::new(Arc::new(config), mss as u16),
++				bbr: Bbr3::from_config(&config, mss as u16),
+ 				base: Instant::now(),
+ 
+ 				flight: VecDeque::new(),
+@@ -2380,8 +2423,8 @@ mod test {
+ 		fn run(
+ 			&mut self,
+ 			max_iters: u64,
+-			mut on_send: impl FnMut(&mut Bbr3) -> ControlFlow<()>,
+-			mut on_ack: impl FnMut(&mut Bbr3, u64, u64, u64) -> ControlFlow<()>,
++			mut on_send: impl FnMut(&mut Bbr3<LFN>) -> ControlFlow<()>,
++			mut on_ack: impl FnMut(&mut Bbr3<LFN>, u64, u64, u64) -> ControlFlow<()>,
+ 		) {
+ 			for _ in 0..max_iters {
+ 				let can_send = self.inflight + self.mss <= self.bbr.window();
+diff --git b/src/bbr3/test/lfn_tests.rs b/src/bbr3/test/lfn_tests.rs
+new file mode 100644
+index 0000000..1f3c77c
+--- /dev/null
++++ b/src/bbr3/test/lfn_tests.rs
+@@ -0,0 +1,167 @@
++use super::*;
++
++#[test]
++fn startup_uses_the_original_high_loss_exit_and_limit() {
++	let mut config = Bbr3Config::default();
++	config.initial_window(300 * 1200);
++	let mut sim = Simulator::<true>::new(config, 1200, 12e6, 10 * MS);
++	sim.round(0, 100, 10 * MS);
++	sim.send(11 * MS, 250);
++	for pn in (100..124).step_by(3) {
++		sim.lose(20 * MS, pn);
++	}
++	sim.ack(21 * MS, (100..200).filter(|&pn| pn >= 124 || (pn - 100) % 3 != 0), false);
++	assert_eq!(sim.bbr.state, BbrState::Drain);
++	assert_eq!(sim.bbr.inflight_longterm, 100 * sim.mss);
++}
++
++#[test]
++fn lfn_factory_is_distinct_and_respects_the_initial_window() {
++	let mut config = Bbr3LfnConfig::default();
++	config.initial_window(1 << 20);
++	let controller = Arc::new(config).build(Instant::now(), 1200);
++	assert_eq!(controller.initial_window(), 1 << 20);
++	assert!(controller.clone_box().into_any().is::<Bbr3Lfn>());
++	let lfn = controller.into_any().downcast::<Bbr3Lfn>().unwrap();
++	assert!(lfn.lfn_loss_exemption && lfn.probe_loss_attribution);
++	let stock = Arc::new(Bbr3Config::default()).build(Instant::now(), 1200);
++	let stock = stock.into_any().downcast::<Bbr3>().unwrap();
++	assert!(!stock.lfn_loss_exemption && !stock.probe_loss_attribution);
++}
++
++fn probe_after_cruise(losses: [u64; 2]) -> Simulator<true> {
++	let mut sim = Simulator::<true>::new(Bbr3Config::default(), 1200, 12e6, 10 * MS);
++	sim.round(0, 100, 10 * MS);
++	sim.bbr.full_bw_reached = true;
++	sim.bbr.start_probe_bw_down(sim.at(10 * MS));
++	sim.bbr.start_probe_bw_cruise();
++	sim.round(11 * MS, 100, 10 * MS);
++	for (i, lost) in losses.into_iter().enumerate() {
++		let t = 22 + 11 * i as u64;
++		let first = sim.pn;
++		sim.send(t * MS, 100);
++		for pn in first..first + lost {
++			sim.lose((t + 9) * MS, pn);
++		}
++		sim.ack((t + 10) * MS, first + lost..first + 100, false);
++	}
++	assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
++	sim.bbr.inflight_longterm = 140 * sim.mss;
++	sim.bbr.start_probe_bw_refill();
++	sim.bbr.round_start = true;
++	sim.bbr
++		.update_probe_bw_cycle_phase(0, sim.at((22 + 11 * losses.len() as u64) * MS));
++	assert!(sim.bbr.bw_probe_samples);
++	sim
++}
++
++#[test]
++fn probe_loss_guard_still_aborts_up_and_recovers() {
++	for (losses, keep) in [([8, 10], true), ([0, 8], false), ([8, 2], false), ([21, 8], false)] {
++		let mut sim = probe_after_cruise(losses);
++		let prior = sim.bbr.inflight_longterm;
++		let first = sim.pn;
++		sim.send(45 * MS, 100);
++		for pn in first + 97..first + 100 {
++			sim.lose(55 * MS, pn);
++		}
++		assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
++		assert!(sim.bbr.in_recovery && sim.bbr.prev_probe_too_high);
++		assert!(!sim.bbr.bw_probe_samples);
++		assert_eq!(sim.bbr.inflight_longterm == prior, keep, "{losses:?}");
++		assert_eq!(sim.bbr.cruise_loss.baseline(sim.at(55 * MS), sim.bbr.min_rtt), 0.0);
++	}
++}
++
++#[test]
++fn probe_loss_guard_requires_two_complete_low_queue_rounds() {
++	let mut history = CruiseLoss::default();
++	let start = Instant::now();
++	let rtt = Duration::from_millis(10);
++	let mut delivered = 0;
++	let mut lost = 0;
++	for (i, (size, low_queue, eligible)) in [
++		(64, true, false), // First boundary
++		(64, true, false),
++		(63, true, false), // Too small
++		(64, true, false),
++		(64, true, true),
++		(64, false, false),
++		(64, true, false),
++		(64, true, true),
++	]
++	.into_iter()
++	.enumerate()
++	{
++		let now = start + rtt * i as u32;
++		delivered += (size - 4) * 1200;
++		lost += 4 * 1200;
++		history.observe(now, delivered, lost, 1200, low_queue);
++		assert_eq!(history.baseline(now, rtt) > LOSS_THRESH, eligible);
++	}
++}
++
++#[test]
++fn probe_loss_guard_rejects_stale_or_excessive_samples() {
++	let sim = probe_after_cruise([8, 10]);
++	let now = sim.at(55 * MS);
++	let mut bbr = sim.bbr;
++	let mut rs = bbr.rs.unwrap();
++	rs.tx_in_flight = 100 * bbr.smss;
++	rs.lost = 8 * bbr.smss;
++	assert!(bbr.keep_probe_limit(now, &rs));
++	rs.is_app_limited = true;
++	assert!(!bbr.keep_probe_limit(now, &rs));
++	rs.is_app_limited = false;
++	assert!(!bbr.keep_probe_limit(now + Duration::from_millis(60), &rs));
++	rs.lost += 1;
++	assert!(!bbr.keep_probe_limit(now, &rs));
++	rs.lost -= 1;
++	rs.tx_in_flight = 116 * bbr.smss;
++	assert!(!bbr.keep_probe_limit(now, &rs));
++	rs.tx_in_flight = 100 * bbr.smss;
++	bbr.rs.as_mut().unwrap().rtt = Duration::from_millis(12);
++	assert!(!bbr.keep_probe_limit(now, &rs));
++	bbr.rs.as_mut().unwrap().rtt = Duration::from_millis(10);
++	bbr.inflight_longterm = u64::MAX;
++	assert!(!bbr.keep_probe_limit(now, &rs));
++}
++
++#[test]
++fn probe_loss_guard_forgets_history_on_explicit_congestion_and_undo() {
++	let sim = probe_after_cruise([8, 10]);
++	let now = sim.at(55 * MS);
++	for (persistent, ecn) in [(false, true), (true, false), (false, false)] {
++		let mut bbr = sim.bbr.clone();
++		if persistent || ecn {
++			bbr.on_congestion_event(now, now, persistent, ecn, 0, sim.pn, SpaceId::Data);
++		} else {
++			bbr.on_spurious_congestion_event();
++		}
++		assert_eq!(bbr.cruise_loss.baseline(now, bbr.min_rtt), 0.0);
++	}
++}
++
++#[test]
++fn exempt_round_skips_initialization_and_preserves_existing_cuts() {
++	let mut sim = Simulator::<true>::new(Bbr3Config::default(), 1200, 1e6, 10 * MS);
++	sim.round(0, 10, 10 * MS);
++	let now = sim.at(10 * MS);
++	let bbr = &mut sim.bbr;
++	bbr.start_probe_bw_down(now);
++	bbr.loss_in_round = true;
++	bbr.inflight_latest = 0;
++	bbr.bw_latest = 0.0;
++	let cut = ((bbr.cwnd as f64 * BETA) as u64, bbr.max_bw * BETA);
++	bbr.adapt_lower_bounds_from_congestion(now);
++
++	assert_eq!(bbr.inflight_shortterm, u64::MAX);
++	assert_eq!(bbr.bw_shortterm, f64::INFINITY);
++	bbr.explicit_congestion_in_round = true;
++	bbr.adapt_lower_bounds_from_congestion(now);
++	assert_eq!((bbr.inflight_shortterm, bbr.bw_shortterm), cut);
++	bbr.explicit_congestion_in_round = false;
++	bbr.start_probe_bw_cruise();
++	bbr.adapt_lower_bounds_from_congestion(now);
++	assert_eq!((bbr.inflight_shortterm, bbr.bw_shortterm), cut);
++}
