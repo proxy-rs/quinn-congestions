@@ -1,0 +1,2 @@
+# Unified diffs need their context markers, including on blank lines.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
