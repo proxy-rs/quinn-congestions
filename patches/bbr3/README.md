@@ -46,7 +46,9 @@ The guard can prevent further cuts but adds no recovery step to raise it.
 
 Use Python 3.11+, Git, and nightly `rustfmt`. From the repository root, pass
 the path to a local [Quinn clone](https://github.com/Tipuch/quinn) containing
-the commit pinned for both `quinn` and `quinn-proto` in [Cargo.toml](../../Cargo.toml).
+the commit in `package.metadata.bbr3.upstream-rev` in [Cargo.toml](../../Cargo.toml).
+The controller uses the published `wind-quinn` and `wind-quinn-proto` packages.
+Their exact versions must match and include the upstream commit's short hash.
 
 ```sh
 python patches/bbr3/replay.py ../quinn
@@ -58,7 +60,8 @@ in a temporary directory. It compares every file in [src/bbr3](../../src/bbr3),
 including the MIT license, ignoring CRLF differences. Neither checkout is
 modified. Normal Cargo builds use the checked-in sources.
 
-1. Update both revisions together and refresh `Cargo.lock`. Review upstream
+1. Update both Wind version pins and the full `upstream-rev` together, then
+   refresh `Cargo.lock`. Review upstream
    file and license changes. The importer expects `mod.rs` and `max_filter.rs`
    under `quinn-proto/src/congestion/bbr3` and the root `LICENSE-MIT`.
 2. Run `python patches/bbr3/replay.py ../quinn --output review` to export

@@ -19,10 +19,14 @@ SERIES = (
 
 
 def baseline(quinn, target):
-    deps = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["dependencies"]
-    rev = deps["quinn-proto"]["rev"]
-    if rev != deps["quinn"]["rev"]:
-        raise SystemExit("quinn and quinn-proto must use the same revision")
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    deps = manifest["dependencies"]
+    rev = manifest["package"]["metadata"]["bbr3"]["upstream-rev"]
+    version = deps["quinn-proto"]["version"]
+    if version != deps["quinn"]["version"] or not version.startswith("="):
+        raise SystemExit("wind-quinn and wind-quinn-proto must pin the same exact version")
+    if len(rev) != 40 or f"-{rev[:7]}." not in version:
+        raise SystemExit(f"BBRv3 upstream-rev does not match wind-quinn {version}")
     print(f"Quinn {rev}", flush=True)
     target.mkdir(parents=True)
     for name in ("mod.rs", "max_filter.rs", "LICENSE-MIT"):
