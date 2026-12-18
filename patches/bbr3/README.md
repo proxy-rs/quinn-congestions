@@ -17,16 +17,54 @@ bytes with `initial_window`. The QUIC receive window is configured separately.
 
 ## Loss handling
 
-- **V1 and V7** keep the short-term bandwidth and inflight bounds on exempt
-  Cruise or Down rounds. Unset bounds stay unset. Previous cuts remain in force.
-- **V2** counts only losses from the current probe toward its loss threshold.
-  Older losses still enter recovery and update the loss counters.
-- **V3** still ends the Up phase when probe loss exceeds 2%. It can preserve
-  an existing long-term inflight limit if the sender has data, the queue is
-  low, and the probe loss rate is at most the smaller loss rate of the two
-  preceding complete Cruise rounds. Each round must cover at least 64
-  segments and have a loss rate above 2% and at most 20%. The last sample
-  expires after six minimum RTTs.
+On a long, high-bandwidth path, packets can be lost even when the queue is
+short. If every probe sees that background loss, the sender can repeatedly
+lower its estimate of how much data the path can carry.
+
+V1, V2, V3 and V7 are experiment labels from the development of this
+controller. The gaps reflect which changes were retained. Selecting
+`Bbr3LfnConfig` enables all four together. The numbers are independent of
+the BBR version and the patch application order.
+
+During bandwidth probing (ProbeBW), the sender maintains a steady rate in
+Cruise, tests for spare capacity in Up and drains the queue in Down.
+
+### Should a loss tighten the short-term bounds?
+
+In a low-queue Cruise or Down round, two changes work together.
+
+- **Skip the reduction (V1).** Keep the current short-term bounds on
+  bandwidth and bytes in flight. Earlier reductions remain in force.
+- **Leave unset bounds unset (V7).** Even if the sender skips the reduction,
+  initializing a bound can pin the window at its current size. V7 skips
+  that initialization too.
+
+### Which losses belong to this probe?
+
+**Attribute losses by send time (V2).** A packet sent during Cruise can be
+declared lost during Up. It still counts toward loss statistics and recovery.
+Only losses of packets sent in the current Up phase count toward the probe's
+loss threshold. Late feedback for those packets counts until the probe's
+feedback window closes.
+
+### Should a failed probe lower the long-term limit?
+
+**Compare probe loss with background loss (V3).** Probe loss above 2% still
+ends Up. The sender can keep its existing long-term limit on bytes in flight
+if the probe sample is not application-limited, the queue is low and probe
+loss does not exceed the background estimate.
+
+The estimate is the lower loss rate of the two preceding complete Cruise
+rounds. Both rounds must pass the low-queue check, cover at least 64
+segments' worth of data each and have loss above 2% and at most 20%.
+The estimate expires six minimum RTTs after the last sample.
+
+For example, qualifying Cruise rounds with 4% and 3% loss give a 3%
+baseline. Assuming the other checks pass, a probe with 2.5% loss ends Up
+and keeps the limit. A probe with 3.5% loss also ends Up and follows the
+normal BBRv3 limit adjustment.
+
+### Safeguards and limitations
 
 The low-queue check requires a minimum RTT measurement at most 15 seconds
 old, an RTT below 1.2 times that minimum, and volume at most 1.15 times the
@@ -39,8 +77,12 @@ The guard can prevent further cuts but adds no recovery step to raise it.
 ## Patch series
 
 - [0001-port-to-quinn-congestions.patch](0001-port-to-quinn-congestions.patch) (imports, ACK adapter for tests, metrics)
-- [0002-loss-exemption-and-probe-attribution.patch](0002-loss-exemption-and-probe-attribution.patch) (existing optional V1, V2)
-- [0003-bbr3-lfn.patch](0003-bbr3-lfn.patch) (LFN factory, strict guard, deferral, tests)
+- [0002-loss-exemption-and-probe-attribution.patch](0002-loss-exemption-and-probe-attribution.patch)
+  adds the optional `Bbr3Config` switches `lfn_loss_exemption` (V1) and
+  `probe_loss_attribution` (V2). Both default to off.
+- [0003-bbr3-lfn.patch](0003-bbr3-lfn.patch) enables both switches for
+  `Bbr3Lfn` and adds the background loss check (V3), deferred bound
+  initialization (V7) and [regression tests](../../src/bbr3/test/lfn_tests.rs).
 
 ## Replay and baseline upgrades
 
